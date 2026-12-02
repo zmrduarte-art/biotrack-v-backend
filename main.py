@@ -1,12 +1,12 @@
 import os
 from datetime import date, datetime, timezone
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.docs import get_swagger_ui_html
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -25,18 +25,11 @@ from models import (
     Usuario,
 )
 from schemas import (
-    AuditoriaOut,
     DespachoFEFORequest,
-    EquipoCreate,
-    EquipoOut,
-    InsumoCreate,
-    InsumoOut,
     LiberarCuarentenaRequest,
     LoginRequest,
     LoteCreate,
-    LoteOut,
     TemperaturaCreate,
-    TokenResponse,
 )
 from security import (
     create_access_token,
@@ -320,7 +313,6 @@ def on_startup():
     seed_initial_data()
 
 
-# 0. Estado del Sistema
 @app.get("/", tags=["0. Estado del Sistema"], summary="Verificar estado del servicio")
 def health_check():
     return {
@@ -331,10 +323,8 @@ def health_check():
     }
 
 
-# RF01: Autenticación y emisión de JWT (CP-06 Rate Limit 5/min)
 @app.post(
     "/api/auth/login",
-    response_model=TokenResponse,
     tags=["1. Autenticación y RBAC"],
     summary="Iniciar sesión y obtener token JWT",
 )
@@ -382,10 +372,8 @@ def login(data: LoginRequest, request: Request, db: Session = Depends(get_db)):
     }
 
 
-# RF02: Gestión de Insumos y Lotes
 @app.get(
     "/api/insumos",
-    response_model=List[InsumoOut],
     tags=["2. Catálogo e Inventario"],
     summary="Listar insumos críticos (búsqueda segura parametrizada)",
 )
@@ -401,52 +389,22 @@ def listar_insumos(
         query = query.filter(
             (Insumo.nombre_insumo.ilike(patron)) | (Insumo.codigo_insumo.ilike(patron))
         )
-    return query.order_by(Insumo.id_insumo.asc()).limit(limit).all()
-
-
-@app.post(
-    "/api/insumos",
-    response_model=InsumoOut,
-    status_code=status.HTTP_201_CREATED,
-    tags=["2. Catálogo e Inventario"],
-    summary="Registrar nuevo insumo clínico",
-)
-def crear_insumo(
-    data: InsumoCreate,
-    request: Request,
-    current=Depends(require_roles(["ADMIN_QF"])),
-    db: Session = Depends(get_db),
-):
-    existe = db.query(Insumo).filter(Insumo.codigo_insumo == data.codigo_insumo.strip()).first()
-    if existe:
-        raise HTTPException(status_code=400, detail="El código de insumo ya existe.")
-
-    nuevo = Insumo(
-        codigo_insumo=data.codigo_insumo.strip(),
-        nombre_insumo=data.nombre_insumo.strip(),
-        categoria=data.categoria.strip(),
-        requiere_cadena_frio=data.requiere_cadena_frio,
-        stock_minimo=data.stock_minimo,
-    )
-    db.add(nuevo)
-    db.flush()
-    registrar_auditoria(
-        db,
-        current["usuario"].id_usuario,
-        "CREAR_INSUMO",
-        "insumos",
-        nuevo.id_insumo,
-        f"Insumo creado: {nuevo.codigo_insumo} - {nuevo.nombre_insumo}",
-        request,
-    )
-    db.commit()
-    db.refresh(nuevo)
-    return nuevo
+    insumos = query.order_by(Insumo.id_insumo.asc()).limit(limit).all()
+    return [
+        {
+            "id_insumo": i.id_insumo,
+            "codigo_insumo": i.codigo_insumo,
+            "nombre_insumo": i.nombre_insumo,
+            "categoria": i.categoria,
+            "requiere_cadena_frio": i.requiere_cadena_frio,
+            "stock_minimo": i.stock_minimo,
+        }
+        for i in insumos
+    ]
 
 
 @app.get(
     "/api/lotes",
-    response_model=List[LoteOut],
     tags=["2. Catálogo e Inventario"],
     summary="Listar lotes ordenados por vencimiento (FEFO)",
 )
@@ -455,12 +413,24 @@ def listar_lotes(
     current=Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    return db.query(Lote).order_by(Lote.fecha_vencimiento.asc()).limit(limit).all()
+    lotes = db.query(Lote).order_by(Lote.fecha_vencimiento.asc()).limit(limit).all()
+    return [
+        {
+            "id_lote": l.id_lote,
+            "id_insumo": l.id_insumo,
+            "id_equipo": l.id_equipo,
+            "codigo_lote": l.codigo_lote,
+            "fecha_vencimiento": str(l.fecha_vencimiento),
+            "cantidad_inicial": l.cantidad_inicial,
+            "cantidad_actual": l.cantidad_actual,
+            "estado": l.estado,
+        }
+        for l in lotes
+    ]
 
 
 @app.post(
     "/api/lotes",
-    response_model=LoteOut,
     status_code=status.HTTP_201_CREATED,
     tags=["2. Catálogo e Inventario"],
     summary="Ingresar nuevo lote al inventario",
@@ -516,10 +486,18 @@ def crear_lote(
     )
     db.commit()
     db.refresh(nuevo_lote)
-    return nuevo_lote
+    return {
+        "id_lote": nuevo_lote.id_lote,
+        "id_insumo": nuevo_lote.id_insumo,
+        "id_equipo": nuevo_lote.id_equipo,
+        "codigo_lote": nuevo_lote.codigo_lote,
+        "fecha_vencimiento": str(nuevo_lote.fecha_vencimiento),
+        "cantidad_inicial": nuevo_lote.cantidad_inicial,
+        "cantidad_actual": nuevo_lote.cantidad_actual,
+        "estado": nuevo_lote.estado,
+    }
 
 
-# RF05: Despacho automático bajo regla FEFO (CP-03) con bloqueo de fila FOR UPDATE
 @app.post(
     "/api/lotes/despacho",
     tags=["3. Inventario y Despacho FEFO"],
@@ -582,10 +560,8 @@ def despachar_fefo(
     }
 
 
-# RF03 y RF04: Cadena de Frío y Cuarentena Preventiva (CP-02)
 @app.get(
     "/api/equipos",
-    response_model=List[EquipoOut],
     tags=["4. Cadena de Frío y Cuarentena"],
     summary="Listar equipos de refrigeración",
 )
@@ -593,44 +569,19 @@ def listar_equipos(
     current=Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    return db.query(EquipoRefrigeracion).order_by(EquipoRefrigeracion.id_equipo.asc()).all()
-
-
-@app.post(
-    "/api/equipos",
-    response_model=EquipoOut,
-    status_code=status.HTTP_201_CREATED,
-    tags=["4. Cadena de Frío y Cuarentena"],
-    summary="Registrar equipo refrigerante",
-)
-def crear_equipo(
-    data: EquipoCreate,
-    request: Request,
-    current=Depends(require_roles(["ADMIN_QF"])),
-    db: Session = Depends(get_db),
-):
-    equipo = EquipoRefrigeracion(
-        codigo_equipo=data.codigo_equipo.strip(),
-        nombre_equipo=data.nombre_equipo.strip(),
-        ubicacion=data.ubicacion.strip(),
-        temp_min=data.temp_min,
-        temp_max=data.temp_max,
-        estado_operativo="NORMAL",
-    )
-    db.add(equipo)
-    db.flush()
-    registrar_auditoria(
-        db,
-        current["usuario"].id_usuario,
-        "CREAR_EQUIPO",
-        "equipos_refrigeracion",
-        equipo.id_equipo,
-        f"Equipo creado: {equipo.codigo_equipo} ({equipo.ubicacion})",
-        request,
-    )
-    db.commit()
-    db.refresh(equipo)
-    return equipo
+    equipos = db.query(EquipoRefrigeracion).order_by(EquipoRefrigeracion.id_equipo.asc()).all()
+    return [
+        {
+            "id_equipo": e.id_equipo,
+            "codigo_equipo": e.codigo_equipo,
+            "nombre_equipo": e.nombre_equipo,
+            "ubicacion": e.ubicacion,
+            "temp_min": float(e.temp_min),
+            "temp_max": float(e.temp_max),
+            "estado_operativo": e.estado_operativo,
+        }
+        for e in equipos
+    ]
 
 
 @app.post(
@@ -704,7 +655,6 @@ def registrar_temperatura(
     }
 
 
-# RF06: Gestión de Cuarentena y Mermas (Solo ADMIN_QF - CP-01)
 @app.post(
     "/api/lotes/liberar",
     tags=["4. Cadena de Frío y Cuarentena"],
@@ -754,10 +704,9 @@ def gestionar_cuarentena(
     return {"mensaje": detalle, "estado_actual": lote.estado}
 
 
-# RF07: Bitácora de Auditoría
 @app.get(
     "/api/auditoria",
-    response_model=List[AuditoriaOut],
+    response_model=List[dict],
     tags=["5. Auditoría y Trazabilidad"],
     summary="Consultar bitácora inmutable de auditoría",
 )
@@ -766,4 +715,17 @@ def listar_auditoria(
     current=Depends(require_roles(["ADMIN_QF", "AUDITOR", "OPERADOR_TENS"])),
     db: Session = Depends(get_db),
 ):
-    return db.query(AuditoriaLog).order_by(AuditoriaLog.id_log.desc()).limit(limit).all()
+    logs = db.query(AuditoriaLog).order_by(AuditoriaLog.id_log.desc()).limit(limit).all()
+    return [
+        {
+            "id_log": log.id_log,
+            "id_usuario": log.id_usuario,
+            "accion": log.accion,
+            "entidad_afectada": log.entidad_afectada,
+            "id_registro_afectado": log.id_registro_afectado,
+            "detalle": log.detalle,
+            "ip_origen": log.ip_origen,
+            "fecha_evento": log.fecha_evento,
+        }
+        for log in logs
+    ]
